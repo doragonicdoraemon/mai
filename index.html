@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>3D Craft Texture Edition</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #87CEEB; touch-action: none; font-family: sans-serif; }
+        #crosshair {
+            position: fixed; top: 40%; left: 50%;
+            width: 15px; height: 15px; border: 2px solid white;
+            border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; z-index: 10;
+        }
+        #joystick-container {
+            position: fixed; bottom: 120px; left: 30px;
+            width: 100px; height: 100px; background: rgba(255,255,255,0.2); border-radius: 50%; z-index: 20;
+        }
+        #joystick-stick {
+            position: absolute; top: 30px; left: 30px;
+            width: 40px; height: 40px; background: rgba(255,255,255,0.5); border-radius: 50%;
+        }
+        #action-ui { position: fixed; bottom: 120px; right: 30px; z-index: 20; }
+        .btn { width: 70px; height: 70px; background: rgba(255,255,255,0.7); border: none; border-radius: 50%; font-weight: bold; }
+        .inv {
+            position: fixed; bottom: 30px; left: 50%; transform: translateX(-50%);
+            display: flex; gap: 8px; z-index: 20; background: rgba(0,0,0,0.5); padding: 8px; border-radius: 8px;
+        }
+        .slot { width: 45px; height: 45px; background: #888; border: 3px solid #444; border-radius: 4px; overflow: hidden; }
+        .selected { border-color: #fff; box-shadow: 0 0 10px #fff; }
+        canvas.preview { width: 100%; height: 100%; image-rendering: pixelated; }
+    </style>
+</head>
+<body>
+    <div id="crosshair"></div>
+    <div id="joystick-container"><div id="joystick-stick"></div></div>
+    <div id="action-ui"><button class="btn" onclick="jump()">JUMP</button></div>
+    <div class="inv" id="inventory"></div>
+
+<script>
+// --- テクスチャ生成エンジン ---
+function createNoiseTexture(baseColor, noiseColor, size = 16) {
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = baseColor;
+    ctx.fillRect(0, 0, size, size);
+    for(let i=0; i<size*size*0.5; i++) {
+        ctx.fillStyle = Math.random() > 0.5 ? noiseColor : 'rgba(0,0,0,0.1)';
+        ctx.fillRect(Math.floor(Math.random()*size), Math.floor(Math.random()*size), 1, 1);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter; // ドットをクッキリさせる！
+    tex.minFilter = THREE.NearestFilter;
+    return { tex, canvas };
+}
+
+// マテリアル定義（テクスチャ付き）
+const blockTypes = [
+    { name: '草', base: '#55a02e', noise: '#468325' },
+    { name: '土', base: '#8B4513', noise: '#5D2E0A' },
+    { name: '石', base: '#808080', noise: '#606060' },
+    { name: '木', base: '#654321', noise: '#3E2712' },
+    { name: '砂', base: '#f0e68c', noise: '#d2b48c' }
+];
+
+let scene, camera, renderer, raycaster;
+let blocks = [];
+let moveForward = 0, moveRight = 0, yaw = 0, pitch = 0;
+let selectedIdx = 0;
+let py = 15, vy = 0, isGrounded = false;
+let touchStartTime = 0, isHolding = false, destroyTimer = null;
+
+const materials = blockTypes.map(t => {
+    const { tex, canvas } = createNoiseTexture(t.base, t.noise);
+    t.canvas = canvas; // UI用
+    return new THREE.MeshLambertMaterial({ map: tex });
+});
+
+function init() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x87CEEB);
+    camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.rotation.order = 'YXZ';
+    renderer = new THREE.WebGLRenderer({ antialias: false }); // ドット感を出すため
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+    raycaster = new THREE.Raycaster();
+
+    const light = new THREE.DirectionalLight(0xffffff, 1.0);
+    light.position.set(10, 20, 10);
+    scene.add(light);
+    scene.add(new THREE.AmbientLight(0x808080));
+
+    // UI生成
+    const inv = document.getElementById('inventory');
+    blockTypes.forEach((t, i) => {
+        const slot = document.createElement('div');
+        slot.className = `slot ${i===0?'selected':''}`;
+        slot.id = `s${i}`;
+        slot.onclick = () => selectSlot(i);
+        const preview = t.canvas;
+        preview.className = 'preview';
+        slot.appendChild(preview);
+        inv.appendChild(slot);
+    });
+
+    generateWorld();
+    setupControls();
+    animate();
+}
+
+function generateWorld() {
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const size = 30;
+    for(let x=-size; x<size; x++) {
+        for(let z=-size; z<size; z++) {
+            const h = Math.floor(Math.sin(x*0.1)*2 + Math.cos(z*0.1)*2) + 5;
+            for(let y=0; y<=h; y++) {
+                let mat = materials[2]; // 石
+                if(y === h) mat = materials[0]; // 草
+                else if(y > h-3) mat = materials[1]; // 土
+                const b = new THREE.Mesh(geo, mat);
+                b.position.set(x, y, z);
+                scene.add(b);
+                blocks.push(b);
+            }
+        }
+    }
+}
+
+function selectSlot(i) {
+    selectedIdx = i;
+    document.querySelectorAll('.slot').forEach((s, idx) => s.classList.toggle('selected', idx === i));
+}
+
+function setupControls() {
+    // ジョイスティックと視点移動は前回と同じ（省略せずに実装）
+    const stick = document.getElementById('joystick-stick');
+    const container = document.getElementById('joystick-container');
+    container.addEventListener('touchstart', e => {
+        const t = e.touches[0];
+        this.origin = { x: t.clientX, y: t.clientY };
+    });
+    container.addEventListener('touchmove', e => {
+        const t = e.touches[0];
+        const dx = t.clientX - this.origin.x;
+        const dy = t.clientY - this.origin.y;
+        const d = Math.min(40, Math.sqrt(dx*dx+dy*dy));
+        const a = Math.atan2(dy, dx);
+        moveRight = Math.cos(a)*(d/40);
+        moveForward = -Math.sin(a)*(d/40);
+        stick.style.transform = `translate(${Math.cos(a)*d}px, ${Math.sin(a)*d}px)`;
+    });
+    container.addEventListener('touchend', () => {
+        moveForward = moveRight = 0;
+        stick.style.transform = `translate(0,0)`;
+    });
+
+    // タップで設置、長押しで破壊
+    let prevT = null;
+    window.addEventListener('touchstart', e => {
+        if(e.touches[0].clientX < 150 && e.touches[0].clientY > window.innerHeight-250) return;
+        prevT = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        touchStartTime = Date.now();
+        isHolding = true;
+        destroyTimer = setTimeout(() => { if(isHolding) removeBlock(); isHolding=false; }, 600);
+    });
+    window.addEventListener('touchmove', e => {
+        if(!prevT) return;
+        const t = e.touches[0];
+        yaw -= (t.clientX - prevT.x) * 0.007;
+        pitch = Math.max(-1.5, Math.min(1.5, pitch - (t.clientY - prevT.y) * 0.007));
+        camera.rotation.set(pitch, yaw, 0);
+        if(Math.abs(t.clientX-prevT.x)>5) { clearTimeout(destroyTimer); isHolding=false; }
+        prevT = { x: t.clientX, y: t.clientY };
+    });
+    window.addEventListener('touchend', () => {
+        if(isHolding && Date.now()-touchStartTime < 300) addBlock();
+        isHolding = false; clearTimeout(destroyTimer);
+    });
+}
+
+function jump() { if(isGrounded) vy = 0.25; }
+
+function addBlock() {
+    raycaster.setFromCamera(new THREE.Vector2(0,0.2), camera);
+    const inter = raycaster.intersectObjects(blocks);
+    if(inter.length > 0) {
+        const p = inter[0].object.position.clone().add(inter[0].face.normal);
+        const b = new THREE.Mesh(new THREE.BoxGeometry(1,1,1), materials[selectedIdx]);
+        b.position.copy(p);
+        scene.add(b);
+        blocks.push(b);
+    }
+}
+
+function removeBlock() {
+    raycaster.setFromCamera(new THREE.Vector2(0,0.2), camera);
+    const inter = raycaster.intersectObjects(blocks);
+    if(inter.length > 0 && inter[0].object.position.y !== 0) {
+        scene.remove(inter[0].object);
+        blocks = blocks.filter(b => b !== inter[0].object);
+    }
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    vy -= 0.015; py += vy;
+    isGrounded = false;
+    blocks.forEach(b => {
+        if(Math.abs(camera.position.x-b.position.x)<0.6 && Math.abs(camera.position.z-b.position.z)<0.6 && py-b.position.y<1.1 && py-b.position.y>0.5) {
+            py = b.position.y+1; vy = 0; isGrounded = true;
+        }
+    });
+    const s = 0.12;
+    camera.position.x += (Math.sin(yaw)*-moveForward + Math.cos(yaw)*moveRight)*s;
+    camera.position.z += (Math.cos(yaw)*-moveForward - Math.sin(yaw)*moveRight)*s;
+    camera.position.y = py + 0.7;
+    renderer.render(scene, camera);
+}
+init();
+</script>
+</body>
+</html>
